@@ -1,4 +1,4 @@
-module github.com/SliverKeigo/docklet-ext-oracle
+module github.com/docklet-db/docklet-ext-oracle
 
 go 1.25.6
 
