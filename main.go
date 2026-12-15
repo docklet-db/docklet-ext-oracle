@@ -8,7 +8,7 @@ import (
 )
 
 // DriverVersion must match manifest.json's version (a test checks).
-const DriverVersion = "0.1.8"
+const DriverVersion = "0.1.9"
 
 func main() {
 	if err := Serve(NewOracleDriver(), DriverVersion, os.Stdin, os.Stdout); err != nil {

@@ -1,6 +1,6 @@
 # docklet-ext-oracle
 
-[Docklet](https://github.com/docklet-db/docklet-app) 的 Oracle 数据库驱动，基于纯 Go [go-ora](https://github.com/sijms/go-ora) 实现，**无需安装 Oracle Instant Client**。支持 Oracle Database 10.2 至 23ai，预编译发布覆盖 macOS（`arm64` / `x64`）与 Windows（`x64` / `arm64`）。
+[Docklet](https://github.com/docklet-db/docklet-app) 的 Oracle 数据库驱动，基于纯 Go [go-ora](https://github.com/sijms/go-ora) 实现，**无需安装 Oracle Instant Client**。支持 Oracle Database 10.2 至 23ai，预编译发布覆盖 macOS（`arm64` / `x64`）、Linux（`x64` / `arm64`）与 Windows（`x64` / `arm64`）。
 
 ## 安装
 
@@ -18,7 +18,7 @@
 ## 本地开发与测试
 
 ```sh
-go test ./...
+go test -race ./...
 ./scripts/package.sh                # 打包到 dist/oracle，可在 Docklet 设置里「从目录安装」
 ./scripts/package.sh darwin amd64   # 交叉编译
 ```

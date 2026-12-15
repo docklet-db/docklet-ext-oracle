@@ -227,7 +227,7 @@ func stats(s *session, schema, table string, isView bool) (TableStats, error) {
 		return out, nil
 	}
 	if strings.EqualFold(schema, s.user) {
-		if found, err := s.text("SELECT SUM(bytes) FROM user_segments WHERE segment_name = :1", table); err == nil && len(found) > 0 {
+		if found, err := s.text("SELECT SUM(bytes) FROM user_segments WHERE segment_name = :1 AND segment_type LIKE 'TABLE%'", table); err == nil && len(found) > 0 {
 			if size := optInt(found[0][0]); size != nil {
 				out.SizeBytes = size
 				return out, nil
@@ -238,7 +238,7 @@ func stats(s *session, schema, table string, isView bool) (TableStats, error) {
 	skip := s.noDbaSegments
 	s.mu.Unlock()
 	if !skip {
-		if found, err := s.text("SELECT SUM(bytes) FROM dba_segments WHERE owner = :1 AND segment_name = :2", schema, table); err == nil && len(found) > 0 {
+		if found, err := s.text("SELECT SUM(bytes) FROM dba_segments WHERE owner = :1 AND segment_name = :2 AND segment_type LIKE 'TABLE%'", schema, table); err == nil && len(found) > 0 {
 			out.SizeBytes = optInt(found[0][0])
 		} else if e, ok := err.(*DatabaseError); ok && e.SQLState != nil && *e.SQLState == "ORA-00942" {
 			s.mu.Lock()
@@ -287,10 +287,93 @@ func details(s *session, schema, table string) (TableDetails, error) {
 	return d, err
 }
 
+func hasOraState(err error, states ...string) bool {
+	if err == nil {
+		return false
+	}
+	if e, ok := err.(*DatabaseError); ok && e.SQLState != nil {
+		for _, st := range states {
+			if *e.SQLState == st {
+				return true
+			}
+		}
+	}
+	msg := err.Error()
+	for _, st := range states {
+		if strings.Contains(msg, st) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMetadataUnavailable(err error) bool {
+	if hasOraState(err, "ORA-31603", "PLS-00201") {
+		return true
+	}
+	return hasOraState(err, "ORA-00904") && strings.Contains(strings.ToUpper(err.Error()), "DBMS_METADATA")
+}
+
+func metadataKind(kind string) string {
+	switch kind {
+	case "PACKAGE BODY":
+		return "PACKAGE_BODY"
+	case "TYPE BODY":
+		return "TYPE_BODY"
+	default:
+		return kind
+	}
+}
+
+func sourceDDL(s *session, schema, kind, name string) (string, error) {
+	var rows [][]sql.NullString
+	var err error
+	switch kind {
+	case "PACKAGE":
+		rows, err = s.text(`SELECT type, text FROM all_source WHERE owner = :1 AND name = :2 AND type IN ('PACKAGE', 'PACKAGE BODY') ORDER BY CASE type WHEN 'PACKAGE' THEN 1 ELSE 2 END, line`, schema, name)
+	case "TYPE":
+		rows, err = s.text(`SELECT type, text FROM all_source WHERE owner = :1 AND name = :2 AND type IN ('TYPE', 'TYPE BODY') ORDER BY CASE type WHEN 'TYPE' THEN 1 ELSE 2 END, line`, schema, name)
+	case "FUNCTION", "PROCEDURE", "TRIGGER", "PACKAGE BODY", "TYPE BODY":
+		rows, err = s.text(`SELECT type, text FROM all_source WHERE owner = :1 AND name = :2 AND type = :3 ORDER BY line`, schema, name, kind)
+	default:
+		return "", nil
+	}
+	if err != nil || len(rows) == 0 {
+		return "", err
+	}
+	var parts []string
+	var curType string
+	var buf strings.Builder
+	flush := func() {
+		body := strings.TrimSpace(buf.String())
+		buf.Reset()
+		if body == "" {
+			return
+		}
+		if !strings.HasPrefix(strings.ToUpper(body), "CREATE") {
+			body = "CREATE OR REPLACE " + body
+		}
+		parts = append(parts, body)
+	}
+	for _, r := range rows {
+		t, line := r[0].String, r[1].String
+		if curType != "" && t != curType {
+			flush()
+		}
+		curType = t
+		buf.WriteString(line)
+		if !strings.HasSuffix(line, "\n") {
+			buf.WriteByte('\n')
+		}
+	}
+	flush()
+	return strings.Join(parts, "\n/\n\n"), nil
+}
+
 func metadataDDL(s *session, query string, args ...any) (string, error) {
 	rows, err := s.text(query, args...)
 	if err != nil {
-		if strings.Contains(err.Error(), "ORA-31608") {
+		if hasOraState(err, "ORA-31608") {
 			return "", nil
 		}
 		return "", err
@@ -350,39 +433,68 @@ func appendTableIndexes(s *session, schema, name string, parts *[]string) error 
 }
 
 func objectDDL(s *session, schema, name string) (string, error) {
-	if err := ensureDDLTransform(s, true); err != nil {
-		return "", err
-	}
-	kinds, err := s.strings(`SELECT object_type FROM all_objects WHERE owner = :1 AND object_name = :2 AND object_type IN ('TABLE', 'VIEW')`, schema, name)
+	kinds, err := s.strings(`
+		SELECT object_type FROM all_objects
+		WHERE owner = :1 AND object_name = :2
+		  AND object_type IN ('TABLE', 'VIEW', 'TYPE', 'TYPE BODY', 'SEQUENCE', 'FUNCTION', 'PROCEDURE', 'PACKAGE', 'PACKAGE BODY', 'TRIGGER')
+		ORDER BY CASE object_type
+			WHEN 'TABLE' THEN 1
+			WHEN 'VIEW' THEN 2
+			WHEN 'SEQUENCE' THEN 3
+			WHEN 'TYPE' THEN 4
+			WHEN 'TYPE BODY' THEN 5
+			WHEN 'PACKAGE' THEN 6
+			WHEN 'PACKAGE BODY' THEN 7
+			WHEN 'FUNCTION' THEN 8
+			WHEN 'PROCEDURE' THEN 9
+			WHEN 'TRIGGER' THEN 10
+			ELSE 11
+		END`, schema, name)
 	if err != nil {
 		return "", err
 	}
 	if len(kinds) == 0 {
 		return "", &DatabaseError{Code: "query", Message: fmt.Sprintf("%s.%s 不存在或没有权限", schema, name)}
 	}
-	var parts []string
-	if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual", kinds[0], name, schema); err != nil {
+	kind := kinds[0]
+	if err := ensureDDLTransform(s, true); err != nil {
+		if isMetadataUnavailable(err) {
+			if ddl, serr := sourceDDL(s, schema, kind, name); serr == nil && ddl != "" {
+				return ddl, nil
+			}
+		}
 		return "", err
 	}
-	if kinds[0] == "TABLE" {
+	var parts []string
+	if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual", metadataKind(kind), name, schema); err != nil {
+		if isMetadataUnavailable(err) {
+			if ddl, serr := sourceDDL(s, schema, kind, name); serr == nil && ddl != "" {
+				return ddl, nil
+			}
+		}
+		return "", err
+	}
+	if kind == "TABLE" {
 		if err := appendTableIndexes(s, schema, name, &parts); err != nil {
 			return "", err
 		}
 	}
-	for _, dep := range []string{"COMMENT", "TRIGGER"} {
-		if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL(:1, :2, :3) FROM dual", dep, name, schema); err != nil {
-			return "", err
+	if kind == "TABLE" || kind == "VIEW" {
+		for _, dep := range []string{"COMMENT", "TRIGGER"} {
+			if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL(:1, :2, :3) FROM dual", dep, name, schema); err != nil && !isMetadataUnavailable(err) {
+				return "", err
+			}
 		}
 	}
 	return strings.Join(parts, "\n\n"), nil
 }
 
 func listObjects(s *session, schema string) ([]SchemaObject, error) {
-	tables, err := s.strings(`SELECT table_name FROM all_tables WHERE owner = :1 AND nested = 'NO' AND secondary = 'N' AND dropped = 'NO' ORDER BY table_name`, schema)
+	tables, err := s.strings(listTablesSQL, schema)
 	if err != nil {
 		return nil, err
 	}
-	refRows, err := s.text(`SELECT DISTINCT k.table_name, r.table_name FROM all_constraints k JOIN all_constraints r ON r.owner = k.r_owner AND r.constraint_name = k.r_constraint_name WHERE k.owner = :1 AND k.constraint_type = 'R' AND r.owner = :2`, schema, schema)
+	refRows, err := s.text(`SELECT DISTINCT k.table_name, r.table_name FROM all_constraints k JOIN all_constraints r ON r.owner = k.r_owner AND r.constraint_name = k.r_constraint_name WHERE k.owner = :1 AND k.constraint_type = 'R' AND r.owner = :2 AND k.table_name <> r.table_name`, schema, schema)
 	if err != nil {
 		return nil, err
 	}
@@ -410,10 +522,20 @@ func listObjects(s *session, schema string) ([]SchemaObject, error) {
 
 func exportDDL(s *session, schema, kind, name string) (ExportedDdl, error) {
 	if err := ensureDDLTransform(s, kind != "TABLE"); err != nil {
+		if isMetadataUnavailable(err) {
+			if ddl, serr := sourceDDL(s, schema, kind, name); serr == nil && ddl != "" {
+				return ExportedDdl{DDL: ddl}, nil
+			}
+		}
 		return ExportedDdl{}, err
 	}
 	var parts []string
-	if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual", kind, name, schema); err != nil {
+	if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DDL(:1, :2, :3) FROM dual", metadataKind(kind), name, schema); err != nil {
+		if isMetadataUnavailable(err) {
+			if ddl, serr := sourceDDL(s, schema, kind, name); serr == nil && ddl != "" {
+				return ExportedDdl{DDL: ddl}, nil
+			}
+		}
 		return ExportedDdl{}, err
 	}
 	var foreignKeys string
@@ -421,11 +543,11 @@ func exportDDL(s *session, schema, kind, name string) (ExportedDdl, error) {
 		if err := appendTableIndexes(s, schema, name, &parts); err != nil {
 			return ExportedDdl{}, err
 		}
-		if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('COMMENT', :1, :2) FROM dual", name, schema); err != nil {
+		if err := appendDDL(s, &parts, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('COMMENT', :1, :2) FROM dual", name, schema); err != nil && !isMetadataUnavailable(err) {
 			return ExportedDdl{}, err
 		}
 		fk, err := metadataDDL(s, "SELECT DBMS_METADATA.GET_DEPENDENT_DDL('REF_CONSTRAINT', :1, :2) FROM dual", name, schema)
-		if err != nil {
+		if err != nil && !isMetadataUnavailable(err) {
 			return ExportedDdl{}, err
 		}
 		foreignKeys = fk

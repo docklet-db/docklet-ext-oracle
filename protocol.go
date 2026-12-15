@@ -12,7 +12,7 @@ import (
 )
 
 const (
-	APIVersion    = "0.1.2"
+	APIVersion    = "0.1.6"
 	maxFrameBytes = 128 << 20
 )
 

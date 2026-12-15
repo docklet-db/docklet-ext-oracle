@@ -23,10 +23,21 @@ func isWordByte(b byte) bool {
 	return b == '_' || b == '$' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
+func qQuoteOpen(sql string, i int) int {
+	n := len(sql)
+	b := sql[i]
+	if (b == 'q' || b == 'Q') && i+2 < n && sql[i+1] == '\'' {
+		return i + 2
+	}
+	if (b == 'n' || b == 'N') && i+3 < n && (sql[i+1] == 'q' || sql[i+1] == 'Q') && sql[i+2] == '\'' {
+		return i + 3
+	}
+	return -1
+}
+
 // scanSQL strips comments/strings/Q-quotes and returns uppercased tokens plus
-// multi-statement flag and the byte offset of the last top-level semicolon.
-func scanSQL(sql string) (tokens []string, multi bool, lastSemi int) {
-	lastSemi = -1
+// multi-statement flag and byte offsets of all top-level semicolons.
+func scanSQL(sql string) (tokens []string, multi bool, semis []int) {
 	i, n, seenSemi := 0, len(sql), false
 	if strings.HasPrefix(sql, "\xef\xbb\xbf") {
 		i = 3
@@ -42,13 +53,13 @@ func scanSQL(sql string) (tokens []string, multi bool, lastSemi int) {
 			for i += 2; i+1 < n && !(sql[i] == '*' && sql[i+1] == '/'); i++ {
 			}
 			i = min(i+2, n)
-		} else if (b == 'q' || b == 'Q') && i+2 < n && sql[i+1] == '\'' {
+		} else if qOpen := qQuoteOpen(sql, i); qOpen >= 0 {
 			multi = multi || seenSemi
-			closeCh := sql[i+2]
+			closeCh := sql[qOpen]
 			if idx := strings.IndexByte("[({<", closeCh); idx >= 0 {
 				closeCh = "])}>"[idx]
 			}
-			for i += 3; i+1 < n && !(sql[i] == closeCh && sql[i+1] == '\''); i++ {
+			for i = qOpen + 1; i+1 < n && !(sql[i] == closeCh && sql[i+1] == '\''); i++ {
 			}
 			i = min(i+2, n)
 		} else if b == '\'' || b == '"' {
@@ -68,7 +79,8 @@ func scanSQL(sql string) (tokens []string, multi bool, lastSemi int) {
 				tokens = append(tokens, sql[start:i])
 			}
 		} else if b == ';' {
-			seenSemi, lastSemi = true, i
+			seenSemi = true
+			semis = append(semis, i)
 			i++
 		} else {
 			multi = multi || seenSemi
@@ -86,17 +98,27 @@ func scanSQL(sql string) (tokens []string, multi bool, lastSemi int) {
 			}
 		}
 	}
-	return tokens, multi, lastSemi
+	return tokens, multi, semis
+}
+
+func firstKeywords(sql string) (string, string) {
+	tokens, _, _ := scanSQL(sql)
+	i := 0
+	for i < len(tokens) && tokens[i] == "(" {
+		i++
+	}
+	if i >= len(tokens) {
+		return "", ""
+	}
+	if i+1 < len(tokens) {
+		return tokens[i], tokens[i+1]
+	}
+	return tokens[i], ""
 }
 
 func firstKeyword(sql string) string {
-	tokens, _, _ := scanSQL(sql)
-	for _, t := range tokens {
-		if t != "(" {
-			return t
-		}
-	}
-	return ""
+	k, _ := firstKeywords(sql)
+	return k
 }
 
 func isMutation(sql string) bool {
@@ -150,9 +172,17 @@ func isMutation(sql string) bool {
 	return false
 }
 
+func isSessionOrSystemAlter(sql string) bool {
+	k1, k2 := firstKeywords(sql)
+	return k1 == "ALTER" && (k2 == "SESSION" || k2 == "SYSTEM")
+}
+
 func returnsRows(sql string) bool { k := firstKeyword(sql); return k == "SELECT" || k == "WITH" }
-func isDDL(sql string) bool       { return ddlKeywords[firstKeyword(sql)] }
-func isPLSQL(sql string) bool     { k := firstKeyword(sql); return k == "BEGIN" || k == "DECLARE" || k == "CALL" }
+func isDDL(sql string) bool {
+	k1, k2 := firstKeywords(sql)
+	return ddlKeywords[k1] && !(k1 == "ALTER" && (k2 == "SESSION" || k2 == "SYSTEM"))
+}
+func isPLSQL(sql string) bool { k := firstKeyword(sql); return k == "BEGIN" || k == "DECLARE" || k == "CALL" }
 
 func transactionControl(sql string) string {
 	tokens, multi, _ := scanSQL(sql)
@@ -199,9 +229,20 @@ func stripTerminator(sql string) string {
 	if isPLSQLText(trimmed) {
 		return trimmed
 	}
-	_, multi, lastSemi := scanSQL(trimmed)
-	if multi || lastSemi < 0 {
+	_, multi, semis := scanSQL(trimmed)
+	if multi || len(semis) == 0 {
 		return trimmed
 	}
-	return strings.TrimSpace(trimmed[:lastSemi] + trimmed[lastSemi+1:])
+	if len(semis) == 1 {
+		return strings.TrimSpace(trimmed[:semis[0]] + trimmed[semis[0]+1:])
+	}
+	var b strings.Builder
+	b.Grow(len(trimmed) - len(semis))
+	prev := 0
+	for _, pos := range semis {
+		b.WriteString(trimmed[prev:pos])
+		prev = pos + 1
+	}
+	b.WriteString(trimmed[prev:])
+	return strings.TrimSpace(b.String())
 }

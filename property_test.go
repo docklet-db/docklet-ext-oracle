@@ -33,6 +33,8 @@ func TestPropertyOracleStatementGuardAndPLSQL(t *testing.T) {
 			p + "EXPLAIN PLAN INTO my_plan FOR SELECT 1 FROM dual",
 			p + "SELECT * FROM emp FOR UPDATE",
 			p + "SELECT a INTO v_a FROM emp",
+			p + "SELECT nq'[']' FROM emp FOR UPDATE -- '",
+			p + "SELECT NQ'[']' FROM emp FOR UPDATE -- '",
 		} {
 			if !isMutation(bad) {
 				t.Fatalf("bypass missed: %q", bad)
@@ -43,16 +45,28 @@ func TestPropertyOracleStatementGuardAndPLSQL(t *testing.T) {
 			p + "SELECT '" + dml + ";' FROM dual",
 			p + "SELECT q'[" + dml + ";]' FROM dual",
 			p + "SELECT Q'!" + dml + ";!' FROM dual",
+			p + "SELECT nq'[" + dml + ";]' FROM dual",
+			p + "SELECT NQ'!" + dml + ";!' FROM dual",
+			p + "SELECT nq'[it's;ok]' FROM dual",
 			p + "EXPLAIN PLAN FOR SELECT 1 FROM dual",
 		} {
 			if isMutation(good) {
 				t.Fatalf("false positive on read: %q", good)
 			}
 		}
-		// Trailing semicolon stripped on SQL even before trailing comment; preserved on PL/SQL.
-		sqlWithComment := p + "SELECT 1 FROM dual; -- note"
-		if got := stripTerminator(sqlWithComment); strings.Contains(got, ";") {
-			t.Fatalf("SQL terminator not stripped before comment: %q -> %q", sqlWithComment, got)
+		// Trailing semicolon(s) stripped on SQL even before trailing comment; preserved on PL/SQL.
+		for _, sqlWithTerm := range []string{
+			p + "SELECT 1 FROM dual; -- note",
+			p + "SELECT 1 FROM dual;;",
+			p + "SELECT 1 FROM dual; ; -- note",
+		} {
+			if got := stripTerminator(sqlWithTerm); strings.Contains(got, ";") {
+				t.Fatalf("SQL terminator not stripped: %q -> %q", sqlWithTerm, got)
+			}
+		}
+		// ALTER SESSION / ALTER SYSTEM must not be classified as DDL.
+		if isDDL(p+"ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY-MM-DD'") || isDDL(p+"ALTER SYSTEM FLUSH SHARED_POOL") {
+			t.Fatalf("ALTER SESSION/SYSTEM misclassified as DDL with prefix %q", p)
 		}
 		unit := units[rng.Intn(len(units))]
 		mod := mods[rng.Intn(len(mods))]
@@ -183,7 +197,7 @@ func TestPropertyOracleJSONCellEncodingAndNonFinite(t *testing.T) {
 
 func TestPropertyOracleSecretRedactionAndConfigValidation(t *testing.T) {
 	rng := rand.New(rand.NewSource(0xD0C41E703))
-	const alph = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-!#$%^*()"
+	const alph = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-!#$%^*()@:"
 	for range 200 {
 		var b strings.Builder
 		b.WriteString("SECR_")
@@ -191,14 +205,20 @@ func TestPropertyOracleSecretRedactionAndConfigValidation(t *testing.T) {
 			b.WriteByte(alph[rng.Intn(len(alph))])
 		}
 		pw := b.String()
-		rawErr := errors.New("parse \"oracle://admin:" + pw + "@bad host:1521/orcl\": invalid character")
-		ce := connectError(rawErr)
-		if strings.Contains(ce.Message, pw) {
-			t.Fatalf("connectError leaked password %q in %q", pw, ce.Message)
-		}
-		qe := queryError(rawErr, "q1")
-		if strings.Contains(qe.Message, pw) {
-			t.Fatalf("queryError leaked password %q in %q", pw, qe.Message)
+		for _, rawMsg := range []string{
+			"parse \"oracle://admin:" + pw + "@bad host:1521/orcl\": invalid character",
+			"dial oracle://admin:" + pw + "@db.local:1521/orcl: timeout",
+			"dial oracle://admin:" + pw + "@db.local:1521?SID=orcl: timeout",
+		} {
+			rawErr := errors.New(rawMsg)
+			ce := connectError(rawErr)
+			if strings.Contains(ce.Message, pw) {
+				t.Fatalf("connectError leaked password %q in %q", pw, ce.Message)
+			}
+			qe := queryError(rawErr, "q1")
+			if strings.Contains(qe.Message, pw) {
+				t.Fatalf("queryError leaked password %q in %q", pw, qe.Message)
+			}
 		}
 	}
 	pw := "pw"

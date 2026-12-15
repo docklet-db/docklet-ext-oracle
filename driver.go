@@ -3,18 +3,27 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
+	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	goora "github.com/sijms/go-ora/v2"
+	"github.com/sijms/go-ora/v2/network"
 )
 
-const connectTimeout = 20 * time.Second
+const (
+	connectTimeout  = 20 * time.Second
+	tlsProbeTimeout = 5 * time.Second
+)
 
 type session struct {
 	db            *sql.DB
@@ -26,6 +35,7 @@ type session struct {
 	tx            *sql.Tx
 	charsetCache  map[string][]int
 	noDbaSegments bool
+	noDbmsSql     bool
 	ddlTransform  string
 }
 
@@ -89,6 +99,13 @@ func NewOracleDriver() *OracleDriver {
 	return &OracleDriver{sessions: map[string]*session{}, running: map[queryKey]context.CancelFunc{}}
 }
 
+func effectiveSSLMode(mode string) string {
+	if mode == "" {
+		return "disable"
+	}
+	return mode
+}
+
 func connectURL(config ConnectionConfig, password *string) (string, error) {
 	if config.Kind != "oracle" {
 		return "", invalidConfig(fmt.Sprintf("expected an Oracle config, got %s", config.Kind))
@@ -101,35 +118,72 @@ func connectURL(config ConnectionConfig, password *string) (string, error) {
 	if config.Port <= 0 || config.Port > 65535 {
 		return "", invalidConfig("port is required")
 	}
-	if password == nil {
+	if password == nil || *password == "" {
 		return "", invalidConfig("password is required")
 	}
 	if config.ConnectBy != "" && config.ConnectBy != "serviceName" && config.ConnectBy != "sid" {
 		return "", invalidConfig("unsupported connectBy: " + config.ConnectBy)
 	}
-	if config.SSLMode != "" && config.SSLMode != "disable" && config.SSLMode != "prefer" && config.SSLMode != "require" {
+	sslMode := effectiveSSLMode(config.SSLMode)
+	if sslMode != "disable" && sslMode != "prefer" && sslMode != "require" {
 		return "", invalidConfig("unsupported sslMode: " + config.SSLMode)
 	}
 	host, name := strings.TrimSpace(config.Host), strings.TrimSpace(config.ServiceName)
-	opts := map[string]string{"PREFETCH_ROWS": "1000"}
-	if config.SSLMode == "require" || config.SSLMode == "prefer" {
-		opts["SSL"], opts["SSL Verify"] = "enable", "false"
+	q := url.Values{}
+	q.Set("PREFETCH_ROWS", "1000")
+	if sslMode == "require" || sslMode == "prefer" {
+		q.Set("SSL", "enable")
+		q.Set("SSL Verify", "false")
+	}
+	u := &url.URL{
+		Scheme: "oracle",
+		User:   url.UserPassword(strings.TrimSpace(config.User), *password),
+		Host:   net.JoinHostPort(host, strconv.Itoa(config.Port)),
 	}
 	if config.ConnectBy == "sid" {
-		opts["SID"] = name
-		return goora.BuildUrl(host, config.Port, "", config.User, *password, opts), nil
+		q.Set("SID", name)
+	} else {
+		u.Path = "/" + name
 	}
-	return goora.BuildUrl(host, config.Port, name, config.User, *password, opts), nil
+	u.RawQuery = q.Encode()
+	return u.String(), nil
 }
 
-func dialOnce(config ConnectionConfig, password *string) (*session, error) {
-	url, err := connectURL(config, password)
+func probeTLS(host string, port int, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	nd := &net.Dialer{Timeout: timeout}
+	return probeTLSWithDialer(ctx, host, net.JoinHostPort(host, strconv.Itoa(port)), nd.DialContext)
+}
+
+func probeTLSWithDialer(ctx context.Context, serverName, addr string, dialContext func(context.Context, string, string) (net.Conn, error)) error {
+	rawConn, err := dialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	tlsConn := tls.Client(rawConn, &tls.Config{ServerName: serverName, InsecureSkipVerify: true})
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		_ = rawConn.Close()
+		return err
+	}
+	_ = tlsConn.Close()
+	return nil
+}
+
+func isOracleServerError(err error) bool {
+	var oracle *network.OracleError
+	return errors.As(err, &oracle)
+}
+
+func isTCPDialError(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+func dialRaw(dsn, user string) (*session, error) {
+	db, err := sql.Open("oracle", dsn)
 	if err != nil {
 		return nil, err
-	}
-	db, err := sql.Open("oracle", url)
-	if err != nil {
-		return nil, connectError(err)
 	}
 	db.SetMaxOpenConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), connectTimeout)
@@ -139,24 +193,62 @@ func dialOnce(config ConnectionConfig, password *string) (*session, error) {
 		err = conn.PingContext(ctx)
 	}
 	if err != nil {
-		db.Close()
-		return nil, connectError(err)
+		_ = db.Close()
+		return nil, err
 	}
-	return &session{db: db, conn: conn, user: strings.ToUpper(strings.TrimSpace(config.User)), autoCommit: true, charsetCache: map[string][]int{}}, nil
+	return &session{db: db, conn: conn, user: strings.ToUpper(strings.TrimSpace(user)), autoCommit: true, charsetCache: map[string][]int{}}, nil
 }
 
 func open(config ConnectionConfig, password *string) (*session, error) {
-	s, err := dialOnce(config, password)
-	if err != nil && config.SSLMode == "prefer" {
-		if e, ok := err.(*DatabaseError); !ok || (e.Code != "authenticationFailed" && e.Code != "invalidConfig") {
-			plain := config
-			plain.SSLMode = "disable"
-			if fb, ferr := dialOnce(plain, password); ferr == nil {
-				return fb, nil
+	return openWith(config, password, probeTLS, dialRaw, tlsProbeTimeout)
+}
+
+func openWith(
+	config ConnectionConfig,
+	password *string,
+	probe func(host string, port int, timeout time.Duration) error,
+	dial func(dsn, user string) (*session, error),
+	probeTimeout time.Duration,
+) (*session, error) {
+	dsn, err := connectURL(config, password)
+	if err != nil {
+		return nil, err
+	}
+	sslMode := effectiveSSLMode(config.SSLMode)
+	if sslMode == "require" || sslMode == "prefer" {
+		if perr := probe(strings.TrimSpace(config.Host), config.Port, probeTimeout); perr != nil {
+			if sslMode == "prefer" && !isTCPDialError(perr) {
+				plain := config
+				plain.SSLMode = "disable"
+				plainDSN, derr := connectURL(plain, password)
+				if derr != nil {
+					return nil, derr
+				}
+				s, ferr := dial(plainDSN, plain.User)
+				if ferr != nil {
+					return nil, connectError(ferr)
+				}
+				return s, nil
 			}
+			return nil, connectError(perr)
 		}
 	}
-	return s, err
+	s, err := dial(dsn, config.User)
+	if err != nil {
+		if sslMode == "prefer" && !isOracleServerError(err) {
+			plain := config
+			plain.SSLMode = "disable"
+			if plainDSN, derr := connectURL(plain, password); derr == nil {
+				if fb, ferr := dial(plainDSN, plain.User); ferr == nil {
+					return fb, nil
+				} else if isOracleServerError(ferr) {
+					return nil, connectError(ferr)
+				}
+			}
+		}
+		return nil, connectError(err)
+	}
+	return s, nil
 }
 
 func (s *session) close() error {
@@ -291,7 +383,9 @@ const oracleSchemas = `'SYS','SYSTEM','OUTLN','DBSNMP','APPQOSSYS','WMSYS','EXFS
 'SPATIAL_CSW_ADMIN_USR','SYSMAN','MGMT_VIEW','APEX_PUBLIC_USER','FLOWS_FILES','DIP','ORACLE_OCM',
 'XS$NULL','OWBSYS','OWBSYS_AUDIT','DVSYS','DVF','LBACSYS','AUDSYS','GSMADMIN_INTERNAL','OJVMSYS'`
 
-const hasVisibleObject = `(EXISTS (SELECT 1 FROM all_tables t WHERE t.owner = u.username) OR EXISTS (SELECT 1 FROM all_views v WHERE v.owner = u.username))`
+const hasVisibleObject = `EXISTS (SELECT 1 FROM all_objects o WHERE o.owner = u.username AND o.object_name NOT LIKE 'BIN$%')`
+
+const listTablesSQL = `SELECT table_name FROM all_tables WHERE owner = :1 AND NVL(nested, 'NO') = 'NO' AND NVL(secondary, 'N') = 'N' AND NVL(dropped, 'NO') = 'NO' AND (iot_type IS NULL OR iot_type <> 'IOT_OVERFLOW') ORDER BY table_name`
 
 func (d *OracleDriver) ListSchemas(id string) ([]SchemaInfo, error) {
 	return withSession(d, id, func(s *session) ([]SchemaInfo, error) {
@@ -328,7 +422,7 @@ func (d *OracleDriver) objects(id, schema, kind, query string) ([]TableInfo, err
 }
 
 func (d *OracleDriver) ListTables(id, schema string) ([]TableInfo, error) {
-	return d.objects(id, schema, "table", `SELECT table_name FROM all_tables WHERE owner = :1 AND nested = 'NO' AND secondary = 'N' AND dropped = 'NO' ORDER BY table_name`)
+	return d.objects(id, schema, "table", listTablesSQL)
 }
 
 func (d *OracleDriver) ListViews(id, schema string) ([]TableInfo, error) {
@@ -338,14 +432,17 @@ func (d *OracleDriver) ListViews(id, schema string) ([]TableInfo, error) {
 func (d *OracleDriver) DescribeTable(id, schema, table string) (TableDescription, error) {
 	return withSession(d, id, func(s *session) (TableDescription, error) {
 		rows, err := s.on().QueryContext(context.Background(), `
-			SELECT c.column_name, c.data_type, c.char_length, c.data_precision, c.data_scale, c.nullable, c.data_default,
+			SELECT c.column_name, c.data_type,
+			       CASE WHEN c.data_type = 'RAW' THEN c.data_length ELSE c.char_length END,
+			       c.data_precision, c.data_scale, c.nullable, c.data_default,
 			       CASE WHEN pk.column_name IS NULL THEN 0 ELSE 1 END, cm.comments
 			FROM all_tab_columns c
 			LEFT JOIN all_col_comments cm ON cm.owner = c.owner AND cm.table_name = c.table_name AND cm.column_name = c.column_name
 			LEFT JOIN (SELECT cc.owner, cc.table_name, cc.column_name FROM all_constraints k
-			           JOIN all_cons_columns cc ON cc.owner = k.owner AND cc.constraint_name = k.constraint_name WHERE k.constraint_type = 'P') pk
+			           JOIN all_cons_columns cc ON cc.owner = k.owner AND cc.constraint_name = k.constraint_name
+			           WHERE k.owner = :1 AND k.table_name = :2 AND k.constraint_type = 'P') pk
 			  ON pk.owner = c.owner AND pk.table_name = c.table_name AND pk.column_name = c.column_name
-			WHERE c.owner = :1 AND c.table_name = :2 ORDER BY c.column_id`, schema, table)
+			WHERE c.owner = :3 AND c.table_name = :4 ORDER BY c.column_id`, schema, table, schema, table)
 		if err != nil {
 			return TableDescription{}, queryError(err, "")
 		}
@@ -430,7 +527,7 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 		}
 		return finish()
 	}
-	if isMutation(stmt) && !isDDL(stmt) {
+	if isMutation(stmt) && !isDDL(stmt) && !isSessionOrSystemAlter(stmt) {
 		if err := s.begin(); err != nil {
 			return fail(err)
 		}
@@ -438,6 +535,9 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 	if !returnsRows(stmt) {
 		done, err := s.on().ExecContext(ctx, stmt)
 		if err != nil {
+			if isDDL(stmt) && isOracleServerError(err) {
+				_ = s.end(true)
+			}
 			return fail(err)
 		}
 		if isDDL(stmt) {
@@ -449,7 +549,7 @@ func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, er
 			s.mu.Unlock()
 		}
 		if !isPLSQL(stmt) {
-			if n, err := done.RowsAffected(); err == nil {
+			if n, err := done.RowsAffected(); err == nil && n >= 0 {
 				result.RowsAffected = &n
 			}
 		}
@@ -521,13 +621,25 @@ var trailingPageClause = regexp.MustCompile(`(?is)\s+OFFSET\s+\d+\s+ROWS\s+FETCH
 func charsetForms(ctx context.Context, s *session, stmt string) []int {
 	key := trailingPageClause.ReplaceAllString(strings.TrimSpace(stmt), "")
 	s.mu.Lock()
+	if s.noDbmsSql {
+		s.mu.Unlock()
+		return nil
+	}
 	if cached, ok := s.charsetCache[key]; ok {
 		s.mu.Unlock()
 		return cached
 	}
 	s.mu.Unlock()
 	var forms sql.NullString
-	if _, err := s.on().ExecContext(ctx, describeForms, stmt, goora.Out{Dest: &forms, Size: 4000}); err != nil || !forms.Valid {
+	if _, err := s.on().ExecContext(ctx, describeForms, stmt, goora.Out{Dest: &forms, Size: 4000}); err != nil {
+		if strings.Contains(err.Error(), "PLS-00201") {
+			s.mu.Lock()
+			s.noDbmsSql = true
+			s.mu.Unlock()
+		}
+		return nil
+	}
+	if !forms.Valid {
 		return nil
 	}
 	out := make([]int, len(forms.String))

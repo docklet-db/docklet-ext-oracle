@@ -60,7 +60,7 @@ func served(t *testing.T) (send func(string), receive func() map[uint64]json.Raw
 func TestCallsAndErrorsCrossTheProcessBoundary(t *testing.T) {
 	send, receive := served(t)
 	cases := []struct{ request, response string }{
-		{`{"id":1,"op":"hello"}`, `{"id":1,"ok":{"kind":"oracle","apiVersion":"0.1.2","driverVersion":"9.9.9"}}`},
+		{`{"id":1,"op":"hello"}`, `{"id":1,"ok":{"kind":"oracle","apiVersion":"0.1.6","driverVersion":"9.9.9"}}`},
 		{`{"id":2,"op":"connect","config":{"kind":"oracle","host":"h","port":1521,"serviceName":"s","user":"u"},"password":"pw"}`,
 			`{"id":2,"ok":{"id":"c1","kind":"oracle","serverVersion":null}}`},
 		{`{"id":3,"op":"connect","config":{"kind":"oracle","host":"h","port":1521,"serviceName":"s","user":"u"},"password":"bad"}`,

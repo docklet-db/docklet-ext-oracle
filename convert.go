@@ -16,6 +16,7 @@ import (
 )
 
 const (
+	oraNullPassword       = 1005
 	oraInvalidCredentials = 1017
 	oraUserCancel         = 1013
 )
@@ -248,7 +249,11 @@ func redactSecrets(msg string) string {
 		}
 		b.WriteString(msg[:i+3])
 		rest := msg[i+3:]
-		if at := strings.IndexByte(rest, '@'); at >= 0 && !strings.ContainsAny(rest[:at], " \t\r\n") {
+		seg := rest
+		if end := strings.IndexAny(rest, " \t\r\n/?"); end >= 0 {
+			seg = rest[:end]
+		}
+		if at := strings.LastIndexByte(seg, '@'); at >= 0 {
 			b.WriteString("***@")
 			msg = rest[at+1:]
 		} else {
@@ -258,7 +263,7 @@ func redactSecrets(msg string) string {
 }
 
 func connectError(err error) *DatabaseError {
-	if oraCode(err) == oraInvalidCredentials {
+	if code := oraCode(err); code == oraInvalidCredentials || code == oraNullPassword {
 		return &DatabaseError{Code: "authenticationFailed"}
 	}
 	return &DatabaseError{Code: "connectionFailed", Message: redactSecrets(err.Error())}
@@ -301,7 +306,7 @@ var wireTypeNames = map[string]string{
 	"OCIClobLocator": "CLOB", "OCIBlobLocator": "BLOB", "OCIFileLocator": "BFILE",
 	"LongRaw": "LONG RAW", "LongVarChar": "LONG", "IBFloat": "BINARY_FLOAT", "IBDouble": "BINARY_DOUBLE",
 	"TimeStampDTY": "TIMESTAMP", "TIMESTAMP": "TIMESTAMP",
-	"TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampTZ": "TIMESTAMP WITH TIME ZONE",
+	"TimeStampTZ_DTY": "TIMESTAMP WITH TIME ZONE", "TimeStampTZ": "TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ": "TIMESTAMP WITH TIME ZONE",
 	"TimeStampLTZ_DTY": "TIMESTAMP WITH LOCAL TIME ZONE", "TimeStampeLTZ": "TIMESTAMP WITH LOCAL TIME ZONE",
 	"IntervalYM_DTY": "INTERVAL YEAR TO MONTH", "IntervalDS_DTY": "INTERVAL DAY TO SECOND",
 	"XMLType": "XMLTYPE", "OCIXMLType": "XMLTYPE", "Boolean": "BOOLEAN",
