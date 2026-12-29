@@ -157,8 +157,8 @@ func newMockSession(t *testing.T, user string, state *mockDBState) (*OracleDrive
 // --- Regression tests for all audit findings ---
 
 func TestVersionAndAPISync(t *testing.T) {
-	if DriverVersion != "0.1.9" {
-		t.Fatalf("DriverVersion = %q, want 0.1.9", DriverVersion)
+	if DriverVersion != "0.1.10" {
+		t.Fatalf("DriverVersion = %q, want 0.1.10", DriverVersion)
 	}
 	if APIVersion != "0.1.6" {
 		t.Fatalf("APIVersion = %q, want 0.1.6", APIVersion)
@@ -174,8 +174,8 @@ func TestVersionAndAPISync(t *testing.T) {
 	if err := json.Unmarshal(raw, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Version != "0.1.9" || m.APIVersion != "0.1.6" {
-		t.Fatalf("manifest = %+v, want version=0.1.9 apiVersion=0.1.6", m)
+	if m.Version != "0.1.10" || m.APIVersion != "0.1.6" {
+		t.Fatalf("manifest = %+v, want version=0.1.10 apiVersion=0.1.6", m)
 	}
 }
 

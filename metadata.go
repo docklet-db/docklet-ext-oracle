@@ -398,7 +398,7 @@ func ensureDDLTransform(s *session, refConstraints bool) error {
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'SEGMENT_ATTRIBUTES', FALSE);
 		DBMS_METADATA.SET_TRANSFORM_PARAM(DBMS_METADATA.SESSION_TRANSFORM, 'REF_CONSTRAINTS', `+refParam+`);
 	END;`); err != nil {
-		return queryError(err, "")
+		return s.queryErr(err, "", "export_ddl")
 	}
 	s.ddlTransform = mode
 	return nil

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/sijms/go-ora/v2/network"
 )
 
 // fake answers schemas and holds a query until it is cancelled.
@@ -501,5 +503,20 @@ func TestExportListsObjectsAndDDLAgainstARealDatabase(t *testing.T) {
 	// The table tab's DDL still has its foreign keys inline.
 	if _, err := d.ObjectDDL(summary.ID, schema, "NOPE_NOT_THERE"); err == nil {
 		t.Error("a missing table should fail")
+	}
+}
+
+func TestOracleQueryErrorWithServerContext(t *testing.T) {
+	err := queryErrorWithContext(
+		&network.OracleError{ErrCode: 942, ErrMsg: "ORA-00942: table or view does not exist"},
+		"q1",
+		"Oracle Database 19c Standard Edition 2 Release 19.0.0.0.0",
+		"describe_table",
+	)
+	if err.SQLState == nil || *err.SQLState != "ORA-00942" {
+		t.Fatalf("expected ORA-00942, got %#v", err.SQLState)
+	}
+	if !strings.Contains(err.Message, "server: Oracle Database 19c") || !strings.Contains(err.Message, "ORA-00942") || !strings.Contains(err.Message, "op: describe_table") {
+		t.Fatalf("missing server/op diagnostic context: %q", err.Message)
 	}
 }

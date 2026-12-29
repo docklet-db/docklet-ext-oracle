@@ -269,17 +269,36 @@ func connectError(err error) *DatabaseError {
 	return &DatabaseError{Code: "connectionFailed", Message: redactSecrets(err.Error())}
 }
 
-func queryError(err error, queryID string) *DatabaseError {
+func queryErrorWithContext(err error, queryID, server, op string) *DatabaseError {
 	code := oraCode(err)
 	if queryID != "" && (code == oraUserCancel || errors.Is(err, context.Canceled)) {
 		return &DatabaseError{Code: "cancelled", Query: queryID}
 	}
-	e := &DatabaseError{Code: "query", Message: redactSecrets(strings.TrimSpace(err.Error()))}
+	msg := redactSecrets(strings.TrimSpace(err.Error()))
+	e := &DatabaseError{Code: "query", Message: msg}
+	var stateStr string
 	if code != 0 {
-		state := fmt.Sprintf("ORA-%05d", code)
-		e.SQLState = &state
+		stateStr = fmt.Sprintf("ORA-%05d", code)
+		e.SQLState = &stateStr
+	}
+	ctxParts := make([]string, 0, 3)
+	if srv := strings.TrimSpace(server); srv != "" {
+		ctxParts = append(ctxParts, "server: "+srv)
+	}
+	if stateStr != "" {
+		ctxParts = append(ctxParts, stateStr)
+	}
+	if opName := strings.TrimSpace(op); opName != "" {
+		ctxParts = append(ctxParts, "op: "+opName)
+	}
+	if len(ctxParts) > 0 && !strings.Contains(e.Message, "\n[server:") {
+		e.Message += "\n[" + strings.Join(ctxParts, " | ") + "]"
 	}
 	return e
+}
+
+func queryError(err error, queryID string) *DatabaseError {
+	return queryErrorWithContext(err, queryID, "", "")
 }
 
 func columnType(dataType string, charLength, precision, scale sql.NullInt64) string {

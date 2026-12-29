@@ -29,6 +29,7 @@ type session struct {
 	db            *sql.DB
 	conn          *sql.Conn
 	user          string
+	serverInfo    string
 	opMu          sync.Mutex
 	mu            sync.Mutex
 	autoCommit    bool
@@ -37,6 +38,10 @@ type session struct {
 	noDbaSegments bool
 	noDbmsSql     bool
 	ddlTransform  string
+}
+
+func (s *session) queryErr(err error, queryID, op string) *DatabaseError {
+	return queryErrorWithContext(err, queryID, s.serverInfo, op)
 }
 
 type queryer interface {
@@ -274,12 +279,12 @@ func (s *session) strings(query string, args ...any) ([]string, error) {
 func (s *session) text(query string, args ...any) ([][]sql.NullString, error) {
 	rows, err := s.on().QueryContext(context.Background(), query, args...)
 	if err != nil {
-		return nil, queryError(err, "")
+		return nil, s.queryErr(err, "", "metadata")
 	}
 	defer rows.Close()
 	cols, err := rows.Columns()
 	if err != nil {
-		return nil, queryError(err, "")
+		return nil, s.queryErr(err, "", "metadata")
 	}
 	targets := make([]any, len(cols))
 	out := [][]sql.NullString{}
@@ -289,23 +294,28 @@ func (s *session) text(query string, args ...any) ([][]sql.NullString, error) {
 			targets[i] = &row[i]
 		}
 		if err := rows.Scan(targets...); err != nil {
-			return nil, queryError(err, "")
+			return nil, s.queryErr(err, "", "metadata")
 		}
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, queryError(err, "")
+		return nil, s.queryErr(err, "", "metadata")
 	}
 	return out, nil
 }
 
 func (s *session) serverVersion() *string {
+	if s.serverInfo != "" {
+		v := s.serverInfo
+		return &v
+	}
 	for _, q := range []string{
 		"SELECT banner FROM v$version WHERE ROWNUM = 1",
 		"SELECT product || ' ' || version FROM product_component_version WHERE product LIKE 'Oracle%' AND ROWNUM = 1",
 	} {
 		if found, err := s.strings(q); err == nil && len(found) > 0 && strings.TrimSpace(found[0]) != "" {
 			first := strings.TrimSpace(strings.SplitN(found[0], "\n", 2)[0])
+			s.serverInfo = first
 			return &first
 		}
 	}
@@ -444,7 +454,7 @@ func (d *OracleDriver) DescribeTable(id, schema, table string) (TableDescription
 			  ON pk.owner = c.owner AND pk.table_name = c.table_name AND pk.column_name = c.column_name
 			WHERE c.owner = :3 AND c.table_name = :4 ORDER BY c.column_id`, schema, table, schema, table)
 		if err != nil {
-			return TableDescription{}, queryError(err, "")
+			return TableDescription{}, s.queryErr(err, "", "describe_table")
 		}
 		defer rows.Close()
 		columns := []ColumnInfo{}
@@ -456,7 +466,7 @@ func (d *OracleDriver) DescribeTable(id, schema, table string) (TableDescription
 				pk                           int64
 			)
 			if err := rows.Scan(&name, &dataType, &charLength, &precision, &scale, &nullable, &defaultValue, &pk, &comment); err != nil {
-				return TableDescription{}, queryError(err, "")
+				return TableDescription{}, s.queryErr(err, "", "describe_table")
 			}
 			col := ColumnInfo{Name: name, DataType: columnType(dataType, charLength, precision, scale), Nullable: nullable == "Y", PrimaryKey: pk == 1}
 			if defaultValue.Valid {
@@ -469,7 +479,7 @@ func (d *OracleDriver) DescribeTable(id, schema, table string) (TableDescription
 			columns = append(columns, col)
 		}
 		if err := rows.Err(); err != nil {
-			return TableDescription{}, queryError(err, "")
+			return TableDescription{}, s.queryErr(err, "", "describe_table")
 		}
 		if len(columns) == 0 {
 			return TableDescription{}, &DatabaseError{Code: "query", Message: fmt.Sprintf("table or view %s.%s not found", schema, table)}
@@ -516,7 +526,7 @@ func (d *OracleDriver) ExecuteQuery(id string, request QueryRequest) (QueryResul
 func run(ctx context.Context, s *session, request QueryRequest) (QueryResult, error) {
 	started, stmt := time.Now(), stripTerminator(request.SQL)
 	result := QueryResult{QueryID: request.QueryID, Columns: []QueryColumn{}, Rows: [][]Value{}}
-	fail := func(err error) (QueryResult, error) { return QueryResult{}, queryError(err, request.QueryID) }
+	fail := func(err error) (QueryResult, error) { return QueryResult{}, s.queryErr(err, request.QueryID, "") }
 	finish := func() (QueryResult, error) {
 		result.InTransaction, result.ElapsedMs = s.inTransaction(), time.Since(started).Milliseconds()
 		return result, nil
@@ -671,7 +681,7 @@ func (d *OracleDriver) SetAutoCommit(id string, on bool) error {
 	_, err := withSession(d, id, func(s *session) (struct{}, error) {
 		if on {
 			if err := s.end(true); err != nil {
-				return struct{}{}, queryError(err, "")
+				return struct{}{}, s.queryErr(err, "", "commit")
 			}
 		}
 		s.mu.Lock()
@@ -685,7 +695,11 @@ func (d *OracleDriver) SetAutoCommit(id string, on bool) error {
 func (d *OracleDriver) endTx(id string, commit bool) error {
 	_, err := withSession(d, id, func(s *session) (struct{}, error) {
 		if err := s.end(commit); err != nil {
-			return struct{}{}, queryError(err, "")
+			op := "rollback"
+			if commit {
+				op = "commit"
+			}
+			return struct{}{}, s.queryErr(err, "", op)
 		}
 		return struct{}{}, nil
 	})
